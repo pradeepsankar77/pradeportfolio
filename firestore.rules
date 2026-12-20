@@ -1,0 +1,497 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This prototype Security Rules file assumes the following structure:
+//
+// Collection: projects
+// Document ID: [a-zA-Z0-9_-]{1,128} (Firestore auto-ID or slug)
+// Access: Public read (portfolio showcase, no PII); admin-only write
+// Fields:
+//   - title: string (required, 1..120 chars) - Project title
+//   - subtitle: string (optional, 0..180 chars) - Short tagline
+//   - category: string (required, 1..60 chars) - e.g. 'AI & Vision', 'Full Stack', 'Tooling'
+//   - year: string (required, 4..20 chars) - e.g. '2026' or '2025-2026'
+//   - summary: string (required, 1..1000 chars) - Overview description
+//   - challenge: string (optional, 0..2000 chars) - Problem statement
+//   - outcome: string (optional, 0..2000 chars) - Solution and results
+//   - stack: list<string> (required, 0..12 items, each 1..50 chars) - Technologies used
+//   - link: string (optional, 0..500 chars, '' or http(s):// URL without whitespace) - Project/repo URL
+//   - tint: string (optional, 0..30 chars, '' or hex color #rgb/#rrggbb/#rrggbbaa) - Card accent color
+//   - featured: bool (optional) - Whether highlighted in bento grid
+//   - status: string (required, enum: 'shipped' | 'idea' | 'in-progress') - Lifecycle status
+//   - createdAt: timestamp (optional, immutable on update) - Creation timestamp
+//   - updatedAt: timestamp (optional) - Last modification timestamp
+//
+// Collection: certificates
+// Document ID: [a-zA-Z0-9_-]{1,128} (Firestore auto-ID or slug)
+// Access: Public read (portfolio credentials, no PII); admin-only write
+// Fields:
+//   - title: string (required, 1..150 chars) - Certificate title
+//   - issuer: string (required, 1..120 chars) - Issuing organization
+//   - year: string (required, 4..20 chars) - Year issued
+//   - credentialId: string (optional, 0..100 chars) - External verification code
+//   - description: string (optional, 0..1000 chars) - Short summary
+//   - skills: list<string> (optional, 0..10 items, each 1..50 chars) - Relevant skills
+//   - fileUrl: string (optional, 0..2048 chars, '' or http(s):// URL without whitespace) - Storage download URL
+//   - fileType: string (optional, enum: 'image' | 'pdf') - Attached asset type
+//   - fileName: string (optional, 0..255 chars, no '/', '\', or '..') - Original filename
+//   - storagePath: string (optional, 0..300 chars, '' or 'certificates/...' without '..') - Cloud Storage object path
+//   - createdAt: timestamp (optional, immutable on update) - Creation timestamp
+//   - updatedAt: timestamp (optional) - Last modification timestamp
+//
+// Collection: siteContent
+// Document ID: 'main' (singleton portfolio content document)
+// Access: Public read (portfolio copy & owner's published contact details); admin-only write
+// Fields (all top-level sections optional to support partial setDoc(..., { merge: true })):
+//   - hero: map (optional, strict keys, bounded strings, roles list <= 20, letterMessages list <= 30)
+//   - about: map (optional, strict keys, bounded strings, education list <= 20, experience list <= 30)
+//   - services: map (optional, strict keys, bounded strings, items list <= 20)
+//   - stack: map (optional, strict keys, bounded strings, groups list <= 20)
+//   - contact: map (optional, strict keys, bounded strings, email & http(s) URL checks)
+//   - certificatesPage: map (optional, strict keys, bounded strings)
+//   - updatedAt: timestamp (optional) - Last modification timestamp
+//
+// All other paths are denied by default.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated Firebase Auth user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Trusted admin check derived strictly from Firebase Auth token claims
+    // Note: The admin email MUST be verified in Firebase Auth (email_verified == true)
+    function isAdmin() {
+      return isAuthenticated() &&
+             request.auth.token.email == 'pradeepsankar62@gmail.com' &&
+             request.auth.token.email_verified == true;
+    }
+
+    // Check if the user owns the resource by path UID
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Ensure UID field matches authenticated user on create (if present)
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure UID field cannot be modified on update (if present)
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate document ID format (auto-ID or safe slug)
+    function isValidDocId(id) {
+      return id is string && id.matches("^[a-zA-Z0-9_-]{1,128}$");
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate document contains only allowed fields (strict schema)
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate immutable fields are not modified, added, or removed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a string value against length bounds
+    function isStringInRange(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate a required string field in request.resource.data
+    function validStringLength(field, minLen, maxLen) {
+      return field in request.resource.data &&
+             isStringInRange(request.resource.data[field], minLen, maxLen);
+    }
+
+    // Validate an optional string field (if present, must be string within bounds)
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+             isStringInRange(request.resource.data[field], minLen, maxLen);
+    }
+
+    // Validate optional boolean field
+    function isValidOptionalBool(field) {
+      return !(field in request.resource.data) ||
+             request.resource.data[field] is bool;
+    }
+
+    // Validate optional timestamp field
+    function isValidOptionalTimestamp(field) {
+      return !(field in request.resource.data) ||
+             request.resource.data[field] is timestamp;
+    }
+
+    // Validate URL format (must be empty string or http(s):// with no whitespace)
+    function isValidUrlOrEmpty(url, maxLen) {
+      return url is string &&
+             url.size() <= maxLen &&
+             (url == '' ||
+              url.matches("^https://[^\\s]+$") ||
+              url.matches("^http://[^\\s]+$"));
+    }
+
+    // Validate optional URL field
+    function isValidOptionalUrlOrEmpty(field, maxLen) {
+      return !(field in request.resource.data) ||
+             isValidUrlOrEmpty(request.resource.data[field], maxLen);
+    }
+
+    // Validate optional hex color tint (empty string or #rgb / #rrggbb / #rrggbbaa)
+    function isValidOptionalHexColor(field) {
+      return !(field in request.resource.data) ||
+             (request.resource.data[field] is string &&
+              request.resource.data[field].size() <= 30 &&
+              (request.resource.data[field] == '' ||
+               request.resource.data[field].matches("^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")));
+    }
+
+    // Validate optional original file name (no directory separators or traversal)
+    function isValidOptionalFileName(field) {
+      return !(field in request.resource.data) ||
+             (request.resource.data[field] is string &&
+              request.resource.data[field].size() <= 255 &&
+              !request.resource.data[field].matches(".*(/|\\\\|\\.\\.).*"));
+    }
+
+    // Validate optional Cloud Storage path scoped under certificates/
+    function isValidOptionalCertStoragePath(field) {
+      return !(field in request.resource.data) ||
+             (request.resource.data[field] is string &&
+              request.resource.data[field].size() <= 300 &&
+              (request.resource.data[field] == '' ||
+               (request.resource.data[field].matches("^certificates/[a-zA-Z0-9._/-]+$") &&
+                !request.resource.data[field].matches(".*\\.\\..*") &&
+                !request.resource.data[field].matches(".*/$"))));
+    }
+
+    // Validate an optional string field inside a nested map
+    function isOptionalMapString(m, key, maxLen) {
+      return !(key in m) || isStringInRange(m[key], 0, maxLen);
+    }
+
+    // Validate an optional list field inside a nested map with bounded size
+    function isOptionalMapList(m, key, maxSize) {
+      return !(key in m) || (m[key] is list && m[key].size() <= maxSize);
+    }
+
+    // Validate optional email string (empty or standard email format)
+    function isOptionalMapEmail(m, key, maxLen) {
+      return !(key in m) ||
+             (m[key] is string &&
+              m[key].size() <= maxLen &&
+              (m[key] == '' ||
+               m[key].matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$")));
+    }
+
+    // Validate optional URL string inside a nested map (empty or http(s)://)
+    function isOptionalMapUrlOrEmpty(m, key, maxLen) {
+      return !(key in m) || isValidUrlOrEmpty(m[key], maxLen);
+    }
+
+    // Deep inspection for a list of up to 10 short non-empty strings (e.g. skills)
+    function isValidStringList10(items) {
+      return items is list &&
+             items.size() <= 10 &&
+             (items.size() < 1 || isStringInRange(items[0], 1, 50)) &&
+             (items.size() < 2 || isStringInRange(items[1], 1, 50)) &&
+             (items.size() < 3 || isStringInRange(items[2], 1, 50)) &&
+             (items.size() < 4 || isStringInRange(items[3], 1, 50)) &&
+             (items.size() < 5 || isStringInRange(items[4], 1, 50)) &&
+             (items.size() < 6 || isStringInRange(items[5], 1, 50)) &&
+             (items.size() < 7 || isStringInRange(items[6], 1, 50)) &&
+             (items.size() < 8 || isStringInRange(items[7], 1, 50)) &&
+             (items.size() < 9 || isStringInRange(items[8], 1, 50)) &&
+             (items.size() < 10 || isStringInRange(items[9], 1, 50));
+    }
+
+    // Deep inspection for a list of up to 12 short non-empty strings (e.g. stack)
+    function isValidStringList12(items) {
+      return items is list &&
+             items.size() <= 12 &&
+             (items.size() < 1 || isStringInRange(items[0], 1, 50)) &&
+             (items.size() < 2 || isStringInRange(items[1], 1, 50)) &&
+             (items.size() < 3 || isStringInRange(items[2], 1, 50)) &&
+             (items.size() < 4 || isStringInRange(items[3], 1, 50)) &&
+             (items.size() < 5 || isStringInRange(items[4], 1, 50)) &&
+             (items.size() < 6 || isStringInRange(items[5], 1, 50)) &&
+             (items.size() < 7 || isStringInRange(items[6], 1, 50)) &&
+             (items.size() < 8 || isStringInRange(items[7], 1, 50)) &&
+             (items.size() < 9 || isStringInRange(items[8], 1, 50)) &&
+             (items.size() < 10 || isStringInRange(items[9], 1, 50)) &&
+             (items.size() < 11 || isStringInRange(items[10], 1, 50)) &&
+             (items.size() < 12 || isStringInRange(items[11], 1, 50));
+    }
+
+    // ===============================================================
+    // Domain Validators (called on BOTH create and update)
+    // ===============================================================
+
+    function isValidProject(data) {
+      let allowedFields = [
+        'title',
+        'subtitle',
+        'category',
+        'year',
+        'summary',
+        'challenge',
+        'outcome',
+        'stack',
+        'link',
+        'tint',
+        'featured',
+        'status',
+        'createdAt',
+        'updatedAt'
+      ];
+      let requiredFields = [
+        'title',
+        'category',
+        'year',
+        'summary',
+        'stack',
+        'status'
+      ];
+      let validStatuses = ['shipped', 'idea', 'in-progress'];
+
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(requiredFields) &&
+             validStringLength('title', 1, 120) &&
+             isValidOptionalString('subtitle', 0, 180) &&
+             validStringLength('category', 1, 60) &&
+             validStringLength('year', 4, 20) &&
+             validStringLength('summary', 1, 1000) &&
+             isValidOptionalString('challenge', 0, 2000) &&
+             isValidOptionalString('outcome', 0, 2000) &&
+             isValidStringList12(data.stack) &&
+             isValidOptionalUrlOrEmpty('link', 500) &&
+             isValidOptionalHexColor('tint') &&
+             isValidOptionalBool('featured') &&
+             data.status is string && data.status in validStatuses &&
+             isValidOptionalTimestamp('createdAt') &&
+             isValidOptionalTimestamp('updatedAt');
+    }
+
+    function isValidCertificate(data) {
+      let allowedFields = [
+        'title',
+        'issuer',
+        'year',
+        'credentialId',
+        'description',
+        'skills',
+        'fileUrl',
+        'fileType',
+        'fileName',
+        'storagePath',
+        'createdAt',
+        'updatedAt'
+      ];
+      let requiredFields = [
+        'title',
+        'issuer',
+        'year'
+      ];
+      let validFileTypes = ['image', 'pdf'];
+
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(requiredFields) &&
+             validStringLength('title', 1, 150) &&
+             validStringLength('issuer', 1, 120) &&
+             validStringLength('year', 4, 20) &&
+             isValidOptionalString('credentialId', 0, 100) &&
+             isValidOptionalString('description', 0, 1000) &&
+             (!('skills' in data) || isValidStringList10(data.skills)) &&
+             isValidOptionalUrlOrEmpty('fileUrl', 2048) &&
+             (!('fileType' in data) || (data.fileType is string && data.fileType in validFileTypes)) &&
+             isValidOptionalFileName('fileName') &&
+             isValidOptionalCertStoragePath('storagePath') &&
+             isValidOptionalTimestamp('createdAt') &&
+             isValidOptionalTimestamp('updatedAt');
+    }
+
+    function isValidHeroSection(s) {
+      return s is map &&
+             s.keys().hasOnly([
+               'brandName',
+               'firstName',
+               'lastName',
+               'statusLabel',
+               'statusDetail',
+               'roles',
+               'headlineLine1',
+               'headlineLine2',
+               'description',
+               'letterEyebrow',
+               'letterGreeting',
+               'letterStamp',
+               'letterPostmark',
+               'letterSeal',
+               'letterMessages'
+             ]) &&
+             isOptionalMapString(s, 'brandName', 80) &&
+             isOptionalMapString(s, 'firstName', 80) &&
+             isOptionalMapString(s, 'lastName', 80) &&
+             isOptionalMapString(s, 'statusLabel', 60) &&
+             isOptionalMapString(s, 'statusDetail', 100) &&
+             isOptionalMapList(s, 'roles', 20) &&
+             isOptionalMapString(s, 'headlineLine1', 160) &&
+             isOptionalMapString(s, 'headlineLine2', 160) &&
+             isOptionalMapString(s, 'description', 1000) &&
+             isOptionalMapString(s, 'letterEyebrow', 100) &&
+             isOptionalMapString(s, 'letterGreeting', 100) &&
+             isOptionalMapString(s, 'letterStamp', 80) &&
+             isOptionalMapString(s, 'letterPostmark', 80) &&
+             isOptionalMapString(s, 'letterSeal', 20) &&
+             isOptionalMapList(s, 'letterMessages', 30);
+    }
+
+    function isValidAboutSection(s) {
+      return s is map &&
+             s.keys().hasOnly(['heading', 'bio', 'quote', 'education', 'experience']) &&
+             isOptionalMapString(s, 'heading', 160) &&
+             isOptionalMapString(s, 'bio', 2000) &&
+             isOptionalMapString(s, 'quote', 500) &&
+             isOptionalMapList(s, 'education', 20) &&
+             isOptionalMapList(s, 'experience', 30);
+    }
+
+    function isValidServicesSection(s) {
+      return s is map &&
+             s.keys().hasOnly(['kicker', 'title', 'subtitle', 'footerLeft', 'footerRight', 'items']) &&
+             isOptionalMapString(s, 'kicker', 120) &&
+             isOptionalMapString(s, 'title', 200) &&
+             isOptionalMapString(s, 'subtitle', 500) &&
+             isOptionalMapString(s, 'footerLeft', 200) &&
+             isOptionalMapString(s, 'footerRight', 200) &&
+             isOptionalMapList(s, 'items', 20);
+    }
+
+    function isValidStackSection(s) {
+      return s is map &&
+             s.keys().hasOnly(['heading', 'subtitle', 'groups']) &&
+             isOptionalMapString(s, 'heading', 160) &&
+             isOptionalMapString(s, 'subtitle', 500) &&
+             isOptionalMapList(s, 'groups', 20);
+    }
+
+    function isValidContactSection(s) {
+      return s is map &&
+             s.keys().hasOnly([
+               'headingLine1',
+               'headingLine2',
+               'email',
+               'phone',
+               'address',
+               'githubUrl',
+               'linkedinUrl',
+               'copyright'
+             ]) &&
+             isOptionalMapString(s, 'headingLine1', 160) &&
+             isOptionalMapString(s, 'headingLine2', 160) &&
+             isOptionalMapEmail(s, 'email', 120) &&
+             isOptionalMapString(s, 'phone', 40) &&
+             isOptionalMapString(s, 'address', 300) &&
+             isOptionalMapUrlOrEmpty(s, 'githubUrl', 500) &&
+             isOptionalMapUrlOrEmpty(s, 'linkedinUrl', 500) &&
+             isOptionalMapString(s, 'copyright', 160);
+    }
+
+    function isValidCertificatesPageSection(s) {
+      return s is map &&
+             s.keys().hasOnly(['kicker', 'headingLine1', 'headingLine2', 'description']) &&
+             isOptionalMapString(s, 'kicker', 120) &&
+             isOptionalMapString(s, 'headingLine1', 160) &&
+             isOptionalMapString(s, 'headingLine2', 160) &&
+             isOptionalMapString(s, 'description', 1000);
+    }
+
+    function isValidSiteContent(data) {
+      let allowedSections = [
+        'hero',
+        'about',
+        'services',
+        'stack',
+        'contact',
+        'certificatesPage',
+        'updatedAt'
+      ];
+
+      return hasOnlyAllowedFields(allowedSections) &&
+             isValidOptionalTimestamp('updatedAt') &&
+             (!('hero' in data) || isValidHeroSection(data.hero)) &&
+             (!('about' in data) || isValidAboutSection(data.about)) &&
+             (!('services' in data) || isValidServicesSection(data.services)) &&
+             (!('stack' in data) || isValidStackSection(data.stack)) &&
+             (!('contact' in data) || isValidContactSection(data.contact)) &&
+             (!('certificatesPage' in data) || isValidCertificatesPageSection(data.certificatesPage));
+    }
+
+    // ===============================================================
+    // Collections
+    // ===============================================================
+
+    // Public portfolio projects showcase; admin-only mutations
+    match /projects/{projectId} {
+      allow read: if true;
+      allow create: if isAdmin() &&
+                       isValidDocId(projectId) &&
+                       isValidProject(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidProject(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if isAdmin();
+    }
+
+    // Public portfolio certificates & credentials; admin-only mutations
+    match /certificates/{certId} {
+      allow read: if true;
+      allow create: if isAdmin() &&
+                       isValidDocId(certId) &&
+                       isValidCertificate(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidCertificate(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if isAdmin();
+    }
+
+    // Public singleton portfolio site copy & layout sections; admin-only mutations
+    match /siteContent/{docId} {
+      allow read: if docId == 'main';
+      allow create: if isAdmin() &&
+                       docId == 'main' &&
+                       isValidSiteContent(request.resource.data);
+      allow update: if isAdmin() &&
+                       docId == 'main' &&
+                       isValidSiteContent(request.resource.data);
+      allow delete: if isAdmin() && docId == 'main';
+    }
+
+    // Default deny all other collections and documents
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
